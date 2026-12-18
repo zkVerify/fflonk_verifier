@@ -19,7 +19,7 @@
 pub mod fr {
     use substrate_bn::{arith::U256, Fr};
 
-    use crate::utils::{IntoBytes, IntoFr};
+    use crate::utils::{IntoBytes, IntoU256};
 
     pub fn serialize<S>(fr: &Fr, s: S) -> Result<S::Ok, S::Error>
     where
@@ -37,12 +37,15 @@ pub mod fr {
     where
         D: serde::Deserializer<'de>,
     {
-        if data.is_human_readable() {
+        let u256 = if data.is_human_readable() {
             let u256: ethnum::U256 = ethnum::serde::decimal::deserialize(data)?;
-            Ok(U256([u256.0[0], u256.0[1]]).into_fr())
+            U256([u256.0[0], u256.0[1]])
         } else {
-            <[u8; 32] as serde::Deserialize>::deserialize(data).map(IntoFr::into_fr)
-        }
+            <[u8; 32] as serde::Deserialize>::deserialize(data).map(IntoU256::into_u256)?
+        };
+        // Reject non-canonical values (>= r) instead of silently reducing them mod r, as
+        // `read_fr` does for proof scalars and `Public` does for public inputs.
+        Fr::new(u256).ok_or_else(|| serde::de::Error::custom("Invalid Fr value"))
     }
 }
 
@@ -77,69 +80,76 @@ mod fq {
     }
 }
 
-mod fq2 {
-    use serde::{Deserialize, Serialize};
-    use substrate_bn::{Fq, Fq2};
-
-    #[derive(Serialize, Deserialize)]
-    struct Fq2Serde(
-        #[serde(with = "super::fq")] Fq,
-        #[serde(with = "super::fq")] Fq,
-    );
-
-    pub fn serialize<S>(fq2: &Fq2, s: S) -> Result<S::Ok, S::Error>
+/// A big-endian 32-byte word: a decimal string in a human readable format, raw bytes otherwise.
+/// It accepts any 256-bit value: range checks belong to the conversion that uses it.
+pub mod word {
+    pub fn serialize<S>(word: &[u8; 32], s: S) -> Result<S::Ok, S::Error>
     where
         S: serde::Serializer,
     {
-        Fq2Serde(fq2.real(), fq2.imaginary()).serialize(s)
+        if s.is_human_readable() {
+            ethnum::serde::decimal::serialize(&ethnum::U256::from_be_bytes(*word), s)
+        } else {
+            s.serialize_bytes(word)
+        }
     }
 
-    pub fn deserialize<'de, D>(data: D) -> Result<Fq2, D::Error>
+    pub fn deserialize<'de, D>(data: D) -> Result<[u8; 32], D::Error>
     where
         D: serde::Deserializer<'de>,
     {
-        let fq2 = Fq2Serde::deserialize(data)?;
-        Ok(Fq2::new(fq2.0, fq2.1))
+        if data.is_human_readable() {
+            ethnum::serde::decimal::deserialize(data).map(|u256: ethnum::U256| u256.to_be_bytes())
+        } else {
+            <[u8; 32] as serde::Deserialize>::deserialize(data)
+        }
     }
 }
 
-pub mod g2 {
-    use serde::{Deserialize, Serialize};
-    use substrate_bn::{AffineG2, Fq2, Group, G2};
+/// Nested arrays of [`word`]s, e.g. `[[u8; 32]; 3]` or `[[[u8; 32]; 2]; 3]`.
+pub mod words {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-    #[derive(Serialize, Deserialize)]
-    struct G2Serde(
-        #[serde(with = "super::fq2")] Fq2,
-        #[serde(with = "super::fq2")] Fq2,
-        #[serde(with = "super::fq2")] Fq2,
-    );
+    #[derive(Serialize, Deserialize, Clone, Copy)]
+    #[serde(transparent)]
+    pub struct Word(#[serde(with = "super::word")] [u8; 32]);
 
-    pub fn serialize<S>(g2: &G2, s: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        G2Serde(g2.x(), g2.y(), g2.z()).serialize(s)
+    /// Map between a nested array of words and the same shape of [`Word`]s.
+    pub trait Words: Sized {
+        type Serde: Serialize + for<'de> Deserialize<'de>;
+        fn to_serde(&self) -> Self::Serde;
+        fn from_serde(serde: Self::Serde) -> Self;
     }
 
-    fn check_point<'de, D>(point: &G2) -> Result<(), D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let mut check = point.clone();
-        check.normalize();
-        AffineG2::new(check.x(), check.y())
-            .map_err(|_e| serde::de::Error::custom("Invalid G2 point"))?;
-        Ok(())
+    impl Words for [u8; 32] {
+        type Serde = Word;
+        fn to_serde(&self) -> Word {
+            Word(*self)
+        }
+        fn from_serde(serde: Word) -> Self {
+            serde.0
+        }
     }
 
-    pub fn deserialize<'de, D>(data: D) -> Result<G2, D::Error>
+    impl<T: Words + Copy, const N: usize> Words for [T; N]
     where
-        D: serde::Deserializer<'de>,
+        [T::Serde; N]: Serialize + for<'de> Deserialize<'de>,
     {
-        let g2 = G2Serde::deserialize(data)?;
-        let candidate = G2::new(g2.0, g2.1, g2.2);
-        check_point::<D>(&candidate)?;
-        Ok(candidate)
+        type Serde = [T::Serde; N];
+        fn to_serde(&self) -> Self::Serde {
+            self.map(|word| word.to_serde())
+        }
+        fn from_serde(serde: Self::Serde) -> Self {
+            serde.map(T::from_serde)
+        }
+    }
+
+    pub fn serialize<T: Words, S: Serializer>(words: &T, s: S) -> Result<S::Ok, S::Error> {
+        words.to_serde().serialize(s)
+    }
+
+    pub fn deserialize<'de, T: Words, D: Deserializer<'de>>(data: D) -> Result<T, D::Error> {
+        T::Serde::deserialize(data).map(T::from_serde)
     }
 }
 
@@ -290,6 +300,131 @@ mod should {
         assert_eq!(vk, other);
     }
 
+    #[derive(Deserialize, Debug)]
+    #[allow(dead_code)]
+    struct TestFr(#[serde(with = "super::fr")] Fr);
+
+    #[cfg(feature = "std")]
+    fn to_fr(value: ethnum::U256) -> Fr {
+        Fr::new(substrate_bn::arith::U256(value.0)).unwrap()
+    }
+
+    #[cfg(feature = "std")]
+    #[rstest::rstest]
+    #[case::zero(ethnum::U256::ZERO)]
+    #[case::largest_canonical(crate::FR_MODULUS - 1)]
+    fn deserialize_a_canonical_fr(#[case] value: ethnum::U256) {
+        let json = format!(r#""{value}""#);
+        let fr = serde_json::from_str::<TestFr>(&json).unwrap().0;
+        assert_eq!(to_fr(value), fr);
+
+        let mut buffer = Vec::new();
+        ciborium::into_writer(&value.to_be_bytes(), &mut buffer).unwrap();
+        let fr = ciborium::from_reader::<TestFr, _>(buffer.as_slice())
+            .unwrap()
+            .0;
+        assert_eq!(to_fr(value), fr);
+    }
+
+    #[cfg(feature = "std")]
+    #[rstest::rstest]
+    #[case::r(crate::FR_MODULUS)]
+    #[case::r_plus_two(crate::FR_MODULUS + 2)]
+    #[case::max(ethnum::U256::MAX)]
+    fn raise_error_if_try_to_deserialize_a_non_canonical_fr(#[case] value: ethnum::U256) {
+        let json = format!(r#""{value}""#);
+        let err = serde_json::from_str::<TestFr>(&json).unwrap_err();
+        assert!(err.to_string().contains("Invalid Fr value"), "{err}");
+
+        let mut buffer = Vec::new();
+        ciborium::into_writer(&value.to_be_bytes(), &mut buffer).unwrap();
+        let err = ciborium::from_reader::<TestFr, _>(buffer.as_slice()).unwrap_err();
+        assert!(err.to_string().contains("Invalid Fr value"), "{err}");
+    }
+
+    #[cfg(feature = "std")]
+    /// The verification key is deserialized through `RawVerificationKey`: every check of the
+    /// conversion applies, in both formats.
+    mod verification_key {
+        use super::*;
+        use crate::{RawVerificationKey, VerificationKeyError};
+        use pretty_assertions::assert_eq;
+
+        /// The BN254 base field order `q`
+        const FQ_MODULUS: ethnum::U256 =
+            ethnum::uint!("0x30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd47");
+
+        fn plus(word: [u8; 32], modulus: ethnum::U256) -> [u8; 32] {
+            (ethnum::U256::from_be_bytes(word) + modulus).to_be_bytes()
+        }
+
+        fn assert_rejected(raw: RawVerificationKey, expected: VerificationKeyError) {
+            let json = serde_json::to_string(&raw).unwrap();
+            let err = serde_json::from_str::<VerificationKey>(&json).unwrap_err();
+            assert!(err.to_string().contains(&expected.to_string()), "{err}");
+
+            let mut cbor = Vec::new();
+            ciborium::into_writer(&raw, &mut cbor).unwrap();
+            let err = ciborium::from_reader::<VerificationKey, _>(cbor.as_slice()).unwrap_err();
+            assert!(err.to_string().contains(&expected.to_string()), "{err}");
+        }
+
+        fn raw() -> RawVerificationKey {
+            VerificationKey::default().into()
+        }
+
+        #[test]
+        fn serialize_as_the_raw_key() {
+            let vk = VerificationKey::default();
+
+            assert_eq!(
+                serde_json::to_value(vk).unwrap(),
+                serde_json::to_value(RawVerificationKey::from(vk)).unwrap()
+            );
+        }
+
+        #[test]
+        fn reject_a_non_canonical_scalar() {
+            let mut raw = raw();
+            // k1 = 2 + r: same field element, different encoding
+            raw.k1 = plus(raw.k1, crate::FR_MODULUS);
+
+            assert_rejected(raw, VerificationKeyError::NotAMemberFr { field: "k1" });
+        }
+
+        #[test]
+        fn reject_a_non_canonical_coordinate() {
+            let mut raw = raw();
+            raw.c0[1] = plus(raw.c0[1], FQ_MODULUS);
+
+            assert_rejected(raw, VerificationKeyError::NotAMemberFq { field: "C0" });
+        }
+
+        #[test]
+        fn reject_an_invalid_g1_point() {
+            let mut raw = raw();
+            raw.c0[0] = [0; 32];
+
+            assert_rejected(raw, VerificationKeyError::InvalidG1Point { field: "C0" });
+        }
+
+        #[test]
+        fn reject_an_invalid_g2_point() {
+            let mut raw = raw();
+            raw.x2[0][0] = [0; 32];
+
+            assert_rejected(raw, VerificationKeyError::InvalidG2Point { field: "X_2" });
+        }
+
+        #[test]
+        fn reject_a_value_that_does_not_fit_in_256_bits() {
+            let mut v = serde_json::to_value(VerificationKey::default()).unwrap();
+            v["k1"] = serde_json::Value::String(format!("{}0", ethnum::U256::MAX));
+
+            assert!(serde_json::from_value::<VerificationKey>(v).is_err());
+        }
+    }
+
     #[test]
     #[should_panic(expected = "Invalid G1 point")]
     fn raise_error_if_try_to_deserialize_an_invalid_g1_point() {
@@ -297,17 +432,6 @@ mod should {
         #[derive(Deserialize)]
         #[allow(dead_code)]
         struct Test(#[cfg_attr(feature = "serde", serde(with = "super::g1"))] G1);
-
-        serde_json::from_str::<Test>(json).unwrap();
-    }
-
-    #[test]
-    #[should_panic(expected = "Invalid G2 point")]
-    fn raise_error_if_try_to_deserialize_an_invalid_g2_point() {
-        let json = r#"[["1", "2"], ["3", "4"], ["5", "6"]]"#;
-        #[derive(Deserialize)]
-        #[allow(dead_code)]
-        struct Test(#[cfg_attr(feature = "serde", serde(with = "super::g2"))] G2);
 
         serde_json::from_str::<Test>(json).unwrap();
     }

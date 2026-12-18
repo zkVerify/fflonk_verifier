@@ -34,8 +34,12 @@ pub(crate) mod utils;
 
 pub use proof::Proof;
 
+/// The verification key as raw bytes: the checked way to build a [`VerificationKey`].
+pub use key::RawVerificationKey;
 /// The verification key.
 pub use key::VerificationKey;
+/// Verification key conversion error.
+pub use key::VerificationKeyError;
 /// The proof data as `U256` fixed array.
 pub use proof::ProofData;
 /// The proof data as fixed size bytes array.

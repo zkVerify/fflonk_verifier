@@ -54,6 +54,23 @@ let pubs = Public::try_from(hex!("0d69b94acdfaca5bacc248a60b35b925a2374644ce0c12
 verify(&vk, &proof, &pubs).unwrap();
 ```
 
+To build a verification key from untrusted bytes use `RawVerificationKey`: its conversion rejects
+any scalar `>= r` or coordinate `>= q` instead of reducing it. `VerificationKey::try_from` also checks that the points are valid;
+`VerificationKey::try_from_validated` skips that costly check for a key that already passed it once.
+
+```rust
+use fflonk_verifier::{RawVerificationKey, VerificationKey};
+# use hex_literal::hex;
+
+let raw: RawVerificationKey = VerificationKey::default().into();
+let vk = VerificationKey::try_from(raw).unwrap();
+
+// The default key has k1 = 2: 2 + r is the same field element, but a different encoding
+let mut not_canonical = raw;
+not_canonical.k1 = hex!("30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000003");
+assert!(VerificationKey::try_from(not_canonical).is_err());
+```
+
 ## Bins
 
 This crate also provide two simple binaries:
