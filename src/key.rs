@@ -15,7 +15,7 @@
 // along with fflonk_verifier.  If not, see <http://www.gnu.org/licenses/>.
 
 use snafu::Snafu;
-use substrate_bn::{arith::U256, AffineG1, AffineG2, Fq, Fq2, Fr, Group, G1, G2};
+use substrate_bn::{arith::U256, AffineG1, AffineG2, Fq, Fq2, Fr, G1, G2};
 
 use crate::{macros::u256, utils::IntoFr};
 
@@ -91,7 +91,9 @@ impl Default for VerificationKey {
 ///
 /// It is the only way to build a [`VerificationKey`] from untrusted bytes. Each scalar must be a
 /// canonical `Fr` element (< r) and each coordinate a canonical `Fq` element (< q); nothing is
-/// silently reduced. Without this, `v` and
+/// silently reduced. Points are Jacobian triples, but `z` must be 1: any other `z` would be
+/// another encoding of the same point (or, with `z = 0`, of the point at infinity). Without
+/// this, `v` and
 /// `v + r` would be one key to the verifier but two different byte strings, and so two different
 /// key hashes to anyone that hashes the encoding.
 ///
@@ -115,10 +117,10 @@ pub struct RawVerificationKey {
     pub w8: [u8; 32],
     #[cfg_attr(feature = "serde", serde(with = "crate::serde::word"))]
     pub wr: [u8; 32],
-    /// Jacobian `[x, y, z]`, each coordinate as `[real, imaginary]`.
+    /// Jacobian `[x, y, z]`, each coordinate as `[real, imaginary]`; `z` must be 1.
     #[cfg_attr(feature = "serde", serde(with = "crate::serde::words", rename = "X_2"))]
     pub x2: [[[u8; 32]; 2]; 3],
-    /// Jacobian `[x, y, z]`.
+    /// Jacobian `[x, y, z]`; `z` must be 1.
     #[cfg_attr(feature = "serde", serde(with = "crate::serde::words", rename = "C0"))]
     pub c0: [[u8; 32]; 3],
 }
@@ -132,6 +134,9 @@ pub enum VerificationKeyError {
     /// A coordinate is not a canonical `Fq` element (>= q)
     #[snafu(display("A coordinate of verification key {field} is not a canonical Fq element"))]
     NotAMemberFq { field: &'static str },
+    /// The point's `z` coordinate is not 1
+    #[snafu(display("Verification key {field} is not in affine form (z != 1)"))]
+    NotAffine { field: &'static str },
     /// The point is not a valid G1 point
     #[snafu(display("Verification key {field} is not a valid G1 point"))]
     InvalidG1Point { field: &'static str },
@@ -162,16 +167,20 @@ const C0: &str = "C0";
 impl RawVerificationKey {
     fn read_x2(&self) -> Result<G2, VerificationKeyError> {
         let [x, y, z] = &self.x2;
-        Ok(G2::new(
-            read_fq2(X2, x)?,
-            read_fq2(X2, y)?,
-            read_fq2(X2, z)?,
-        ))
+        let (x, y) = (read_fq2(X2, x)?, read_fq2(X2, y)?);
+        if read_fq2(X2, z)? != Fq2::one() {
+            return Err(VerificationKeyError::NotAffine { field: X2 });
+        }
+        Ok(G2::new(x, y, Fq2::one()))
     }
 
     fn read_c0(&self) -> Result<G1, VerificationKeyError> {
         let [x, y, z] = &self.c0;
-        Ok(G1::new(read_fq(C0, x)?, read_fq(C0, y)?, read_fq(C0, z)?))
+        let (x, y) = (read_fq(C0, x)?, read_fq(C0, y)?);
+        if read_fq(C0, z)? != Fq::one() {
+            return Err(VerificationKeyError::NotAffine { field: C0 });
+        }
+        Ok(G1::new(x, y, Fq::one()))
     }
 
     fn with_points(&self, x2: G2, c0: G1) -> Result<VerificationKey, VerificationKeyError> {
@@ -193,19 +202,16 @@ impl RawVerificationKey {
 impl TryFrom<RawVerificationKey> for VerificationKey {
     type Error = VerificationKeyError;
 
-    /// Full validation: canonical encodings, and both points on their curve (G2 also in its
-    /// subgroup). Use it when a key is first accepted, e.g. on registration.
+    /// Full validation: canonical encodings, affine points (`z = 1`), and both points on their
+    /// curve (G2 also in its subgroup). Use it when a key is first accepted, e.g. on
+    /// registration.
     fn try_from(raw: RawVerificationKey) -> Result<Self, Self::Error> {
         let x2 = raw.read_x2()?;
-        let mut check = x2;
-        check.normalize();
-        AffineG2::new(check.x(), check.y())
+        AffineG2::new(x2.x(), x2.y())
             .map_err(|_| VerificationKeyError::InvalidG2Point { field: X2 })?;
 
         let c0 = raw.read_c0()?;
-        let mut check = c0;
-        check.normalize();
-        AffineG1::new(check.x(), check.y())
+        AffineG1::new(c0.x(), c0.y())
             .map_err(|_| VerificationKeyError::InvalidG1Point { field: C0 })?;
 
         raw.with_points(x2, c0)
@@ -214,16 +220,12 @@ impl TryFrom<RawVerificationKey> for VerificationKey {
 
 impl VerificationKey {
     /// Convert a key that already passed [`TryFrom<RawVerificationKey>`] once, skipping the costly
-    /// curve and subgroup checks of the points but still rejecting any scalar >= r or coordinate
-    /// >= q. The points are returned normalized.
+    /// curve and subgroup checks of the points but still rejecting any scalar >= r, coordinate
+    /// >= q or point with `z != 1`.
     ///
     /// Do not use it on a key that was never fully validated.
     pub fn try_from_validated(raw: &RawVerificationKey) -> Result<Self, VerificationKeyError> {
-        let mut x2 = raw.read_x2()?;
-        x2.normalize();
-        let mut c0 = raw.read_c0()?;
-        c0.normalize();
-        raw.with_points(x2, c0)
+        raw.with_points(raw.read_x2()?, raw.read_c0()?)
     }
 }
 
@@ -388,6 +390,57 @@ mod should {
 
         assert_eq!(
             Err(VerificationKeyError::NotAMemberFq { field: X2 }),
+            convert(raw)
+        );
+    }
+
+    #[rstest]
+    #[case::zero(Fq::zero())]
+    #[case::two(Fq::one() + Fq::one())]
+    fn reject_a_c0_not_in_affine_form(
+        #[case] z: Fq,
+        #[values(checked, validated)] convert: Convert,
+    ) {
+        let mut raw = raw();
+        raw.c0[2] = fq_bytes(z);
+
+        assert_eq!(
+            Err(VerificationKeyError::NotAffine { field: C0 }),
+            convert(raw)
+        );
+    }
+
+    #[test]
+    fn reject_a_c0_rescaled_to_another_jacobian_encoding() {
+        // (l^2 x, l^3 y, l) is the same point as (x, y, 1)
+        let vk = VerificationKey::default();
+        let l = Fq::one() + Fq::one();
+        let mut raw = raw();
+        raw.c0 = [
+            fq_bytes(vk.c0.x() * l * l),
+            fq_bytes(vk.c0.y() * l * l * l),
+            fq_bytes(l),
+        ];
+
+        assert_eq!(
+            Err(VerificationKeyError::NotAffine { field: C0 }),
+            checked(raw)
+        );
+    }
+
+    #[rstest]
+    #[case::zero([[0; 32]; 2])]
+    #[case::imaginary_one([[0; 32], fq_bytes(Fq::one())])]
+    #[case::one_plus_i(fq2_bytes(Fq2::new(Fq::one(), Fq::one())))]
+    fn reject_a_x2_not_in_affine_form(
+        #[case] z: [[u8; 32]; 2],
+        #[values(checked, validated)] convert: Convert,
+    ) {
+        let mut raw = raw();
+        raw.x2[2] = z;
+
+        assert_eq!(
+            Err(VerificationKeyError::NotAffine { field: X2 }),
             convert(raw)
         );
     }
