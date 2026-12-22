@@ -3,6 +3,8 @@
 A Rust implementation of Polygon's FFlonk verifier for CDK prover. The proof is 768 bytes (24 big-endian
 unsigned 256 bits integers) and the expected public input is 32 bytes (a big-endian unsigned 256 bits integer).
 To build the proof and public input from the raw bytes you can use the implemented `TryFrom` trait.
+The public input must be a canonical BN254 scalar field element (less than the field modulus r),
+otherwise the conversion fails.
 
 The solidity reference implementation from Polygon
 [is in solidity](https://github.com/0xPolygon/cdk-validium-contracts/blob/cecd53e0b1e39cd9df1a79215eedbbb636b4e0a7/contracts/verifiers/FflonkVerifier.sol)
@@ -14,7 +16,7 @@ use `serde` feature.
 ## Usage
 
 ```rust
-use fflonk_verifier::{verify, VerificationKey, Proof} ;
+use fflonk_verifier::{verify, Public, VerificationKey, Proof} ;
 # use hex_literal::hex;
 
 let data = hex!(
@@ -47,9 +49,26 @@ let data = hex!(
 );
 let vk = VerificationKey::default();
 let proof = Proof::try_from(&data).unwrap();
-let pubs = hex!("0d69b94acdfaca5bacc248a60b35b925a2374644ce0c1205db68228c8921d9d9").into();
+let pubs = Public::try_from(hex!("0d69b94acdfaca5bacc248a60b35b925a2374644ce0c1205db68228c8921d9d9")).unwrap();
 
 verify(&vk, &proof, &pubs).unwrap();
+```
+
+To build a verification key from untrusted bytes use `RawVerificationKey`: its conversion rejects
+any scalar `>= r` or coordinate `>= q` instead of reducing it. `VerificationKey::try_from` also checks that the points are valid;
+`VerificationKey::try_from_validated` skips that costly check for a key that already passed it once.
+
+```rust
+use fflonk_verifier::{RawVerificationKey, VerificationKey};
+# use hex_literal::hex;
+
+let raw: RawVerificationKey = VerificationKey::default().into();
+let vk = VerificationKey::try_from(raw).unwrap();
+
+// The default key has k1 = 2: 2 + r is the same field element, but a different encoding
+let mut not_canonical = raw;
+not_canonical.k1 = hex!("30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000003");
+assert!(VerificationKey::try_from(not_canonical).is_err());
 ```
 
 ## Bins
